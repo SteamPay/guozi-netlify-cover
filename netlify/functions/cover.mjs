@@ -135,6 +135,33 @@ async function decryptCover(bytes) {
   if (!image) throw new CoverError("image_not_webp_or_jpeg_after_decrypt");
   return image;
 }
+const THUMB_TARGET_BYTES = 60 * 1024;
+const THUMB_MAX_INPUT_PIXELS = 12_000_000;
+const THUMB_PRESETS = [[480, 65], [400, 52], [320, 45]];
+
+async function mobileCover(image) {
+  if (image.bytes.byteLength <= THUMB_TARGET_BYTES) return image;
+  try {
+    // A packaging or decoder failure must not break otherwise working covers.
+    const {default: sharp} = await import("sharp");
+    const source = sharp(image.bytes, {limitInputPixels: THUMB_MAX_INPUT_PIXELS});
+    let smallest = image;
+    for (const [edge, quality] of THUMB_PRESETS) {
+      const bytes = await source.clone().autoOrient()
+        .resize({width: edge, height: edge, fit: "inside", withoutEnlargement: true})
+        .webp({quality, effort: 2}).toBuffer();
+      if (bytes.byteLength < smallest.bytes.byteLength) {
+        smallest = {bytes, mime: "image/webp", thumbnail: true};
+        if (bytes.byteLength <= THUMB_TARGET_BYTES) break;
+      }
+    }
+    return smallest;
+  } catch {
+    console.warn("cover_thumbnail_fallback");
+    return image;
+  }
+}
+
 // Netlify's CDN must not cache a token-protected function response publicly.
 const coverCache = new Map();
 const COVER_CACHE_BYTES = 8 * 1024 * 1024;
@@ -169,6 +196,7 @@ function netlifyImageResponse(image, head, hit) {
     "Netlify-CDN-Cache-Control":"no-store",
     "Vary":"Authorization",
     "X-Cover-Cache":hit ? "HIT" : "MISS",
+    "X-Cover-Variant":image.thumbnail ? "thumbnail" : "original",
     "X-Content-Type-Options":"nosniff",
   }});
 }
@@ -183,7 +211,7 @@ async function handleCover(request, token) {
   try {
     const key = path[1], cached = cachedCover(key);
     if (cached) return netlifyImageResponse(cached, head, true);
-    const image = await decryptCover(await getBytes(CDN + key, MAX_BYTES, "image"));
+    const image = await mobileCover(await decryptCover(await getBytes(CDN + key, MAX_BYTES, "image")));
     rememberCover(key, image);
     return netlifyImageResponse(image, head, false);
   } catch (error) {

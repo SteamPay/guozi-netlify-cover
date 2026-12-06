@@ -1,0 +1,7 @@
+{
+  "name": "guozi-netlify-cover",
+  "version": "1.1.0",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "dependencies": { "sharp": "0.35.6" }
+}
