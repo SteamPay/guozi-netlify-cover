@@ -115,11 +115,18 @@ function detectCover(bytes) {
   }
   return null;
 }
-async function decryptCover(bytes) {
+async function measureCoverStage(timing, name, run) {
+  const start = performance.now();
+  try { return await run(); }
+  finally { timing[name] = performance.now() - start; }
+}
+
+async function decryptCover(bytes, timing) {
   const plain = detectCover(bytes);
   if (plain) return plain;
   if (bytes.length < 16 || bytes.length % 16 !== 0) throw new CoverError("image_unexpected_cipher_length");
-  const {key, iv} = await getProtocol();
+  const {key, iv} = await measureCoverStage(timing, "config", getProtocol);
+  const decryptStart = performance.now();
   let decoded;
   try {
     // Web Crypto requires PKCS#7. Encrypt empty input with the last ciphertext block as IV
@@ -132,6 +139,7 @@ async function decryptCover(bytes) {
     decoded = new Uint8Array(await webcrypto.subtle.decrypt({name: "AES-CBC", iv}, key, padded));
   } catch { throw new CoverError("image_decrypt_failed"); }
   const image = detectCover(decoded);
+  timing.decrypt = performance.now() - decryptStart;
   if (!image) throw new CoverError("image_not_webp_or_jpeg_after_decrypt");
   return image;
 }
@@ -188,7 +196,11 @@ function rememberCover(key, image) {
   coverCache.set(key, {image, until: Date.now() + 900_000});
   coverCacheSize += image.bytes.byteLength;
 }
-function netlifyImageResponse(image, head, hit) {
+function netlifyImageResponse(image, head, hit, timing) {
+  const stages = {app: performance.now() - timing.start, image: timing.image,
+    config: timing.config, decrypt: timing.decrypt, resize: timing.resize};
+  const serverTiming = Object.entries(stages)
+    .map(([name, ms]) => `cover_${name};dur=${ms.toFixed(1)}`).join(', ');
   return new Response(head ? null : image.bytes, {headers:{
     "Content-Type":image.mime,
     "Content-Length":String(image.bytes.byteLength),
@@ -197,10 +209,13 @@ function netlifyImageResponse(image, head, hit) {
     "Vary":"Authorization",
     "X-Cover-Cache":hit ? "HIT" : "MISS",
     "X-Cover-Variant":image.thumbnail ? "thumbnail" : "original",
+    "Server-Timing":serverTiming,
+    "X-Cover-Timing":serverTiming,
     "X-Content-Type-Options":"nosniff",
   }});
 }
 async function handleCover(request, token) {
+  const start = performance.now();
   const url = new URL(request.url), head = request.method === "HEAD";
   if (request.method !== "GET" && !head) return reply("method_not_allowed", 405, head);
   if (url.pathname === "/health" && !url.search) return reply("ok", 200, head);
@@ -209,11 +224,14 @@ async function handleCover(request, token) {
   if (typeof token !== "string" || !/^[a-zA-Z0-9_-]{32,128}$/.test(token)) return reply("worker_token_not_configured", 503, head);
   if (!credentialsMatch(request, token)) return reply("unauthorized", 401, head);
   try {
+    const timing = {start, image: 0, config: 0, decrypt: 0, resize: 0};
     const key = path[1], cached = cachedCover(key);
-    if (cached) return netlifyImageResponse(cached, head, true);
-    const image = await mobileCover(await decryptCover(await getBytes(CDN + key, MAX_BYTES, "image")));
+    if (cached) return netlifyImageResponse(cached, head, true, timing);
+    const bytes = await measureCoverStage(timing, "image", () => getBytes(CDN + key, MAX_BYTES, "image"));
+    const decoded = await decryptCover(bytes, timing);
+    const image = await measureCoverStage(timing, "resize", () => mobileCover(decoded));
     rememberCover(key, image);
-    return netlifyImageResponse(image, head, false);
+    return netlifyImageResponse(image, head, false, timing);
   } catch (error) {
     const code = error instanceof CoverError ? error.message : "worker_failed";
     const status = error instanceof CoverError ? error.status : 502;
