@@ -1,11 +1,14 @@
 import { webcrypto } from "node:crypto";
 const CDN = "https://new2.adjykj.com";
-const COVER_SITE = "https://rxcqo.dfyywnzli.cc";
-const PROTOCOL = COVER_SITE + "/static/web/js/plugins/crypto-image-protocol.js";
+const IMAGE_REFERER = "https://rxcqo.dfyywnzli.cc/";
+const PROTOCOL_PATH = "/static/web/js/plugins/crypto-image-protocol.js";
+const PERMANENT_CONFIG = {name: "permanent", url: "https://huangguoai.com" + PROTOCOL_PATH, timeout: 2500};
+const PREVIOUS_CONFIG = {name: "previous", url: new URL(PROTOCOL_PATH, IMAGE_REFERER).href, timeout: 8000};
 const COVER_PATH = /^\/cover(\/upload_01\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.(?:jpe?g|png|bmp)\.webp)$/i;
 const MAX_BYTES = 2 * 1024 * 1024;
 const encoder = new TextEncoder();
-let protocolCache;
+const protocolCache = new Map();
+let retryPermanentAt = 0;
 
 class CoverError extends Error {
   constructor(code, status = 502) {
@@ -26,14 +29,14 @@ function credentialsMatch(request, secret) {
   for (let i = 0; i < b.length; i++) difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return difference === 0;
 }
-async function getBytes(url, limit, mode) {
+async function getBytes(url, limit, mode, timeout = 8000) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), timeout);
   let reader;
   try {
     const headers = mode === "config"
       ? {Accept: "application/javascript,text/javascript", "User-Agent": "Mozilla/5.0"}
-      : {Accept: "image/webp,image/*,application/octet-stream", Referer: `${COVER_SITE}/`, "User-Agent": "Mozilla/5.0"};
+      : {Accept: "image/webp,image/*,application/octet-stream", Referer: IMAGE_REFERER, "User-Agent": "Mozilla/5.0"};
     const response = await fetch(url, {headers, redirect: "manual", signal: controller.signal});
     if (response.status !== 200) {
       controller.abort();
@@ -82,9 +85,10 @@ async function getBytes(url, limit, mode) {
     if (reader) { try { reader.releaseLock(); } catch {} }
   }
 }
-async function getProtocol() {
-  if (protocolCache && protocolCache.until > Date.now()) return protocolCache;
-  const source = new TextDecoder().decode(await getBytes(PROTOCOL, 8192, "config"));
+async function getProtocol(upstream) {
+  const cached = protocolCache.get(upstream.name);
+  if (cached && cached.until > Date.now()) return cached;
+  const source = new TextDecoder().decode(await getBytes(upstream.url, 8192, "config", upstream.timeout));
   const match = /CryptoImageProtocol\s*=\s*Object\.freeze\(\s*(\{[\s\S]*?\})\s*\)/.exec(source);
   if (!match) throw new CoverError("config_format_changed");
   let data;
@@ -93,7 +97,9 @@ async function getProtocol() {
   const bytes = encoder.encode(data.decryptKey), iv = encoder.encode(data.decryptIV);
   if (![16, 24, 32].includes(bytes.length) || iv.length !== 16) throw new CoverError("config_bad_aes_parameters");
   const key = await webcrypto.subtle.importKey("raw", bytes, "AES-CBC", false, ["encrypt", "decrypt"]);
-  return protocolCache = {key, iv, until: Date.now() + 300_000};
+  const protocol = {key, iv, until: Date.now() + 300_000};
+  protocolCache.set(upstream.name, protocol);
+  return protocol;
 }
 function validWebp(bytes) {
   if (bytes.length < 20) return null;
@@ -118,15 +124,38 @@ function detectCover(bytes) {
 async function measureCoverStage(timing, name, run) {
   const start = performance.now();
   try { return await run(); }
-  finally { timing[name] = performance.now() - start; }
+  finally { timing[name] += performance.now() - start; }
 }
 
 async function decryptCover(bytes, timing) {
   const plain = detectCover(bytes);
   if (plain) return plain;
   if (bytes.length < 16 || bytes.length % 16 !== 0) throw new CoverError("image_unexpected_cipher_length");
-  const {key, iv} = await measureCoverStage(timing, "config", getProtocol);
-  const decryptStart = performance.now();
+  const sources = Date.now() >= retryPermanentAt ? [PERMANENT_CONFIG, PREVIOUS_CONFIG] : [PREVIOUS_CONFIG];
+  let lastError;
+  for (const upstream of sources) {
+    let protocol;
+    try {
+      protocol = await measureCoverStage(timing, "config", () => getProtocol(upstream));
+    } catch (error) {
+      // Back off in this instance if the permanent endpoint is unreachable or malformed.
+      if (upstream === PERMANENT_CONFIG) retryPermanentAt = Date.now() + 60_000;
+      lastError = error;
+      continue;
+    }
+    try {
+      const image = await measureCoverStage(timing, "decrypt", () => decryptWithProtocol(bytes, protocol));
+      timing.configSource = upstream.name;
+      return image;
+    } catch (error) {
+      // A well-formed configuration may not match this CDN object. Try the previous one.
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+async function decryptWithProtocol(bytes, {key, iv}) {
   let decoded;
   try {
     // Web Crypto requires PKCS#7. Encrypt empty input with the last ciphertext block as IV
@@ -139,7 +168,6 @@ async function decryptCover(bytes, timing) {
     decoded = new Uint8Array(await webcrypto.subtle.decrypt({name: "AES-CBC", iv}, key, padded));
   } catch { throw new CoverError("image_decrypt_failed"); }
   const image = detectCover(decoded);
-  timing.decrypt = performance.now() - decryptStart;
   if (!image) throw new CoverError("image_not_webp_or_jpeg_after_decrypt");
   return image;
 }
@@ -209,6 +237,7 @@ function netlifyImageResponse(image, head, hit, timing) {
     "Vary":"Authorization",
     "X-Cover-Cache":hit ? "HIT" : "MISS",
     "X-Cover-Variant":image.thumbnail ? "thumbnail" : "original",
+    "X-Cover-Config-Source":image.configSource || "none",
     "Server-Timing":serverTiming,
     "X-Cover-Timing":serverTiming,
     "X-Content-Type-Options":"nosniff",
@@ -230,6 +259,7 @@ async function handleCover(request, token) {
     const bytes = await measureCoverStage(timing, "image", () => getBytes(CDN + key, MAX_BYTES, "image"));
     const decoded = await decryptCover(bytes, timing);
     const image = await measureCoverStage(timing, "resize", () => mobileCover(decoded));
+    image.configSource = timing.configSource;
     rememberCover(key, image);
     return netlifyImageResponse(image, head, false, timing);
   } catch (error) {
