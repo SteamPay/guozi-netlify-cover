@@ -5,7 +5,7 @@ const LEGACY_SITE = "https://huangguoai.com";
 const PROTOCOL_PATH = "/static/web/js/plugins/crypto-image-protocol.js";
 const PERMANENT_CONFIG = {name: "permanent", url: LEGACY_SITE + PROTOCOL_PATH, timeout: 2500};
 const PREVIOUS_CONFIG = {name: "previous", url: "https://rxcqo.dfyywnzli.cc" + PROTOCOL_PATH, timeout: 8000};
-const PUBLISH_SCRIPT = "https://huangguotv.github.io/publish.js";
+const PUBLISH_PAGE = "https://huangguo88.pages.dev/";
 const COVER_PATH = /^\/(?:cover|thumb)(\/upload_01\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.(?:jpe?g|png|bmp)\.webp)$/i;
 const MAX_BYTES = 2 * 1024 * 1024;
 const THUMB_TARGET_BYTES = 60 * 1024;
@@ -120,7 +120,7 @@ function publicOrigin(value) {
     return url.origin;
   } catch { return null; }
 }
-async function discoveryText(url, limit, timeout = 5000) {
+async function discoveryText(url, limit, timeout = 5000, scanImageConfig = false) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
@@ -140,7 +140,7 @@ async function discoveryText(url, limit, timeout = 5000) {
         size += value.byteLength;
         if (size > limit) throw new CoverError("discovery_too_large");
         chunks.push(value);
-        if (url !== PUBLISH_SCRIPT) {
+        if (scanImageConfig) {
           const prefix = chunks.map(chunk => new TextDecoder().decode(chunk)).join("");
           if (/\{\s*"enabled"\s*:\s*true\s*,\s*"base"\s*:\s*"[^"]+"\s*,\s*"hosts"\s*:\s*\[/.test(prefix)) return prefix;
         }
@@ -158,26 +158,59 @@ async function discoveryText(url, limit, timeout = 5000) {
     throw new CoverError("discovery_unreachable");
   } finally { clearTimeout(timer); }
 }
-function parsePublishedSites(script) {
-  const block = /\bconst\s+SPEED_LINES\s*=\s*\[([\s\S]*?)\];/.exec(script);
-  if (!block) throw new CoverError("publish_format_changed");
-  const sites = [...block[1].matchAll(/\burl\s*:\s*['"](https:\/\/[^'"\s]+)['"]/g)]
-    .map(match => publicOrigin(match[1])).filter(Boolean);
-  if (!sites.length) throw new CoverError("publish_no_sites");
-  return [...new Set(sites)].slice(0, 5);
+function directoryScriptUrl(html) {
+  for (const tag of html.matchAll(/<script\b[^>]*\ssrc\s*=\s*(["'])([^"']+)\1[^>]*>/gi)) {
+    let url;
+    try { url = new URL(tag[2].replace(/&amp;/gi, '&'), PUBLISH_PAGE); } catch { continue; }
+    if (url.origin + '/' !== PUBLISH_PAGE || url.username || url.password || url.pathname !== '/publish.js') continue;
+    url.hash = '';
+    return url.href;
+  }
+  throw new CoverError('publish_script_missing');
 }
-async function publishedSites(force = false) {
+// Parse literal strings only. The publisher's JavaScript is never executed.
+function directoryList(script, key) {
+  const block = new RegExp('^\\s*(?:var|let|const)\\s+' + key + '\\s*=\\s*\\[([^\\]]*)\\]', 'm').exec(script);
+  if (!block) throw new CoverError('publish_format_changed');
+  const values = new Set();
+  let rest = block[1];
+  while (rest.trim()) {
+    const token = /^\s*(?:\/\/[^\r\n]*|(["'])([^'"\r\n]+)\1\s*(?:,|$))/.exec(rest);
+    if (!token) throw new CoverError('publish_format_changed');
+    if (token[2]) values.add(token[2].toLowerCase());
+    rest = rest.slice(token[0].length);
+  }
+  return [...values];
+}
+function parsePublishedSites(script) {
+  const labels = directoryList(script,'subdomains').filter(x => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(x));
+  const roots = directoryList(script,'urls').filter(x => /^[a-z0-9.-]+\.[a-z]{2,63}\/?$/.test(x) && publicOrigin('https://' + x));
+  const fast = directoryList(script,'highSpeedUrls').map(publicOrigin).filter(Boolean).slice(0,2);
+  const latest = [];
+  const count = Math.min(6, roots.length * 3, labels.length);
+  for (let i=0; i<count; i++) {
+    const prefix = labels.splice(Math.floor(Math.random()*labels.length),1)[0];
+    const site = publicOrigin('https://' + prefix + '.' + roots[i % roots.length]);
+    if (site) latest.push(site);
+  }
+  const sites = [...new Set([...latest.slice(0,3), ...fast, ...latest.slice(3)])].filter(site => site + '/' !== PUBLISH_PAGE);
+  if (!sites.length) throw new CoverError('publish_no_sites');
+  return sites;
+}
+async function publishedSites(force) {
   if (!force && publishedSitesUntil > Date.now()) return publishedSitesCache;
   if (publishedSitesFlight) return publishedSitesFlight;
   publishedSitesFlight = (async () => {
-    const sites = parsePublishedSites(await discoveryText(PUBLISH_SCRIPT, 65_536));
+    const html = await discoveryText(PUBLISH_PAGE,65536);
+    const script = await discoveryText(directoryScriptUrl(html),262144);
+    const sites = parsePublishedSites(script);
     publishedSitesCache = sites;
-    publishedSitesUntil = Date.now() + 300_000;
+    publishedSitesUntil = Date.now() + 300000;
     return sites;
   })();
-  try { return await publishedSitesFlight; }
-  finally { publishedSitesFlight = null; }
+  try { return await publishedSitesFlight; } finally { publishedSitesFlight = null; }
 }
+
 function sourceFromPage(site, html) {
   const match = /\{\s*"enabled"\s*:\s*true\s*,\s*"base"\s*:\s*"([^"]+)"\s*,\s*"hosts"\s*:\s*\[/.exec(html);
   const cdn = match && publicOrigin(match[1]);
@@ -189,11 +222,14 @@ async function discoverSources(force = false) {
   if (retryDiscoveryAt > Date.now()) throw new CoverError("discovery_retry_later");
   discoveryFlight = (async () => {
     const sites = await publishedSites(force);
-    const results = await Promise.allSettled(sites.map(async site =>
-      sourceFromPage(site, await discoveryText(site + "/", 1024 * 1024, 6000))));
-    const sources = results.filter(result => result.status === "fulfilled").map(result => result.value);
-    if (!sources.length) throw new CoverError("published_sites_unreachable");
-    return sources;
+    // Keep the original five-request concurrency limit. Try remaining sites only if needed.
+    for (let i=0; i<sites.length; i+=5) {
+      const choices = await Promise.allSettled(sites.slice(i,i+5).map(async site =>
+        sourceFromPage(site, await discoveryText(site+'/',1024*1024,6000,true))));
+      const sources = choices.filter(x=>x.status==='fulfilled').map(x=>x.value);
+      if (sources.length) return sources;
+    }
+    throw new CoverError('published_sites_unreachable');
   })();
   try { return await discoveryFlight; }
   catch (error) { retryDiscoveryAt = Date.now() + 15_000; throw error; }
@@ -500,3 +536,4 @@ async function handler(request) {
 
 export default handler;
 export const config = {path: ["/health", "/cover/*", "/thumb/*"]};
+
